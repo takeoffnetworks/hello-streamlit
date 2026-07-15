@@ -1,2 +1,3 @@
 WC-012 cumulative publication validation
 Task 1: establish the plan artifact.
+Task 2: extend the same artifact from the dependent task.
