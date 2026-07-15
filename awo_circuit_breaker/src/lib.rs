@@ -23,11 +23,22 @@ impl fmt::Display for CircuitBreakerError {
 
 impl Error for CircuitBreakerError {}
 
+/// The current state of a [`CircuitBreaker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitBreakerState {
+    /// Calls may proceed and failures are counted.
+    Closed,
+    /// The configured failure threshold has been reached.
+    Open,
+}
+
 /// A circuit breaker configured with a failure threshold and reset timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CircuitBreaker {
     failure_threshold: u64,
     reset_timeout_ms: u64,
+    failure_count: u64,
+    state: CircuitBreakerState,
 }
 
 impl CircuitBreaker {
@@ -49,6 +60,8 @@ impl CircuitBreaker {
         Ok(Self {
             failure_threshold,
             reset_timeout_ms,
+            failure_count: 0,
+            state: CircuitBreakerState::Closed,
         })
     }
 
@@ -61,11 +74,35 @@ impl CircuitBreaker {
     pub const fn reset_timeout_ms(&self) -> u64 {
         self.reset_timeout_ms
     }
+
+    /// Returns the current circuit breaker state.
+    pub const fn state(&self) -> CircuitBreakerState {
+        self.state
+    }
+
+    /// Records a failure and opens the circuit at the configured threshold.
+    pub fn record_failure(&mut self) {
+        if self.state == CircuitBreakerState::Open {
+            return;
+        }
+
+        self.failure_count += 1;
+        if self.failure_count == self.failure_threshold {
+            self.state = CircuitBreakerState::Open;
+        }
+    }
+
+    /// Records a success, clearing accumulated failures while the circuit is closed.
+    pub fn record_success(&mut self) {
+        if self.state == CircuitBreakerState::Closed {
+            self.failure_count = 0;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CircuitBreaker, CircuitBreakerError};
+    use super::{CircuitBreaker, CircuitBreakerError, CircuitBreakerState};
 
     #[test]
     fn accepts_nonzero_configuration() {
@@ -76,6 +113,8 @@ mod tests {
             Ok(CircuitBreaker {
                 failure_threshold: 3,
                 reset_timeout_ms: 1_000,
+                failure_count: 0,
+                state: CircuitBreakerState::Closed,
             })
         );
     }
@@ -94,5 +133,45 @@ mod tests {
             CircuitBreaker::new(3, 0),
             Err(CircuitBreakerError::ZeroResetTimeout)
         );
+    }
+
+    #[test]
+    fn opens_exactly_at_failure_threshold() {
+        let mut breaker = CircuitBreaker::new(3, 1_000).unwrap();
+
+        assert_eq!(breaker.state(), CircuitBreakerState::Closed);
+
+        breaker.record_failure();
+        assert_eq!(breaker.state(), CircuitBreakerState::Closed);
+
+        breaker.record_failure();
+        assert_eq!(breaker.state(), CircuitBreakerState::Closed);
+
+        breaker.record_failure();
+        assert_eq!(breaker.state(), CircuitBreakerState::Open);
+    }
+
+    #[test]
+    fn success_while_closed_resets_consecutive_failures() {
+        let mut breaker = CircuitBreaker::new(2, 1_000).unwrap();
+
+        breaker.record_failure();
+        breaker.record_success();
+        breaker.record_failure();
+
+        assert_eq!(breaker.state(), CircuitBreakerState::Closed);
+
+        breaker.record_failure();
+        assert_eq!(breaker.state(), CircuitBreakerState::Open);
+    }
+
+    #[test]
+    fn success_does_not_close_an_open_breaker() {
+        let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
+
+        breaker.record_failure();
+        breaker.record_success();
+
+        assert_eq!(breaker.state(), CircuitBreakerState::Open);
     }
 }
