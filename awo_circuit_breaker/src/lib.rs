@@ -39,6 +39,7 @@ pub struct CircuitBreaker {
     reset_timeout_ms: u64,
     failure_count: u64,
     state: CircuitBreakerState,
+    opened_at_ms: Option<u64>,
 }
 
 impl CircuitBreaker {
@@ -62,6 +63,7 @@ impl CircuitBreaker {
             reset_timeout_ms,
             failure_count: 0,
             state: CircuitBreakerState::Closed,
+            opened_at_ms: None,
         })
     }
 
@@ -80,8 +82,8 @@ impl CircuitBreaker {
         self.state
     }
 
-    /// Records a failure and opens the circuit at the configured threshold.
-    pub fn record_failure(&mut self) {
+    /// Records a failure at `current_time_ms` and opens the circuit at the configured threshold.
+    pub fn record_failure(&mut self, current_time_ms: u64) {
         if self.state == CircuitBreakerState::Open {
             return;
         }
@@ -89,6 +91,21 @@ impl CircuitBreaker {
         self.failure_count += 1;
         if self.failure_count == self.failure_threshold {
             self.state = CircuitBreakerState::Open;
+            self.opened_at_ms = Some(current_time_ms);
+        }
+    }
+
+    /// Returns whether an open circuit has reached its reset timeout.
+    ///
+    /// Eligibility begins exactly at the timeout boundary. If the supplied
+    /// timestamp is earlier than the opening timestamp, elapsed time saturates
+    /// at zero rather than underflowing.
+    pub const fn is_recovery_eligible(&self, current_time_ms: u64) -> bool {
+        match self.opened_at_ms {
+            Some(opened_at_ms) => {
+                current_time_ms.saturating_sub(opened_at_ms) >= self.reset_timeout_ms
+            }
+            None => false,
         }
     }
 
@@ -115,6 +132,7 @@ mod tests {
                 reset_timeout_ms: 1_000,
                 failure_count: 0,
                 state: CircuitBreakerState::Closed,
+                opened_at_ms: None,
             })
         );
     }
@@ -141,13 +159,13 @@ mod tests {
 
         assert_eq!(breaker.state(), CircuitBreakerState::Closed);
 
-        breaker.record_failure();
+        breaker.record_failure(100);
         assert_eq!(breaker.state(), CircuitBreakerState::Closed);
 
-        breaker.record_failure();
+        breaker.record_failure(200);
         assert_eq!(breaker.state(), CircuitBreakerState::Closed);
 
-        breaker.record_failure();
+        breaker.record_failure(300);
         assert_eq!(breaker.state(), CircuitBreakerState::Open);
     }
 
@@ -155,13 +173,13 @@ mod tests {
     fn success_while_closed_resets_consecutive_failures() {
         let mut breaker = CircuitBreaker::new(2, 1_000).unwrap();
 
-        breaker.record_failure();
+        breaker.record_failure(100);
         breaker.record_success();
-        breaker.record_failure();
+        breaker.record_failure(200);
 
         assert_eq!(breaker.state(), CircuitBreakerState::Closed);
 
-        breaker.record_failure();
+        breaker.record_failure(300);
         assert_eq!(breaker.state(), CircuitBreakerState::Open);
     }
 
@@ -169,9 +187,50 @@ mod tests {
     fn success_does_not_close_an_open_breaker() {
         let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
 
-        breaker.record_failure();
+        breaker.record_failure(100);
         breaker.record_success();
 
         assert_eq!(breaker.state(), CircuitBreakerState::Open);
+    }
+
+    #[test]
+    fn recovery_is_not_eligible_before_reset_timeout() {
+        let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
+        breaker.record_failure(5_000);
+
+        assert!(!breaker.is_recovery_eligible(5_999));
+    }
+
+    #[test]
+    fn recovery_is_eligible_after_reset_timeout() {
+        let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
+        breaker.record_failure(5_000);
+
+        assert!(breaker.is_recovery_eligible(6_001));
+    }
+
+    #[test]
+    fn recovery_is_eligible_at_inclusive_reset_timeout_boundary() {
+        let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
+        breaker.record_failure(5_000);
+
+        assert!(breaker.is_recovery_eligible(6_000));
+    }
+
+    #[test]
+    fn timestamp_rollback_saturates_elapsed_time() {
+        let mut breaker = CircuitBreaker::new(1, 1_000).unwrap();
+        breaker.record_failure(u64::MAX);
+
+        assert!(!breaker.is_recovery_eligible(0));
+    }
+
+    #[test]
+    fn recovery_handles_u64_extremes() {
+        let mut breaker = CircuitBreaker::new(1, u64::MAX).unwrap();
+        breaker.record_failure(0);
+
+        assert!(!breaker.is_recovery_eligible(u64::MAX - 1));
+        assert!(breaker.is_recovery_eligible(u64::MAX));
     }
 }
